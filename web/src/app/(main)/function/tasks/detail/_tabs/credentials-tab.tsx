@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CopyIcon, EyeIcon, EyeOffIcon, PlusIcon, TrashIcon } from "lucide-react";
+import { PlusIcon, TrashIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,14 +12,14 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type { TaskCredential } from "@/lib/types";
+import { setVisibleInterval } from "@/lib/polling";
 
 // Credentials tab (#3): the task's test accounts — user-declared (program alias
 // accounts) and agent-recorded (accounts the workers registered themselves).
-// Passwords render masked; reveal and copy are explicit.
+// Passwords are masked server-side and never sent to the browser.
 export function CredentialsTab({ taskId }: { taskId: string }) {
   const [items, setItems] = React.useState<TaskCredential[] | null>(null);
   const [error, setError] = React.useState("");
-  const [revealed, setRevealed] = React.useState<Set<number>>(new Set());
   const [domain, setDomain] = React.useState("");
   const [username, setUsername] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -39,8 +39,8 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     load();
     // Agent runs can record credentials mid-task; a light poll keeps the tab current.
-    const timer = setInterval(load, 15000);
-    return () => clearInterval(timer);
+    const stopPolling = setVisibleInterval(load, 15000);
+    return stopPolling;
   }, [load]);
 
   async function add() {
@@ -72,15 +72,6 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
     } catch (e) {
       setError((e as Error).message);
     }
-  }
-
-  function toggle(id: number) {
-    setRevealed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -115,24 +106,8 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
                 </Badge>
                 <div className="ml-auto flex items-center gap-1">
                   <code className="max-w-40 truncate rounded bg-muted px-2 py-0.5 text-sm">
-                    {c.password === "" ? "— agent generates —" : revealed.has(c.id) ? c.password : "•".repeat(Math.min(c.password.length, 12))}
+                    {c.password === "" ? "— agent generates —" : "stored, hidden"}
                   </code>
-                  {c.password !== "" ? (
-                    <>
-                      <Button size="icon" variant="ghost" className="size-7" aria-label={revealed.has(c.id) ? "Hide password" : "Reveal password"} onClick={() => toggle(c.id)}>
-                        {revealed.has(c.id) ? <EyeOffIcon /> : <EyeIcon />}
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="size-7"
-                        aria-label="Copy password"
-                        onClick={() => navigator.clipboard?.writeText(c.password).catch(() => {})}
-                      >
-                        <CopyIcon />
-                      </Button>
-                    </>
-                  ) : null}
                   <Button size="icon" variant="ghost" className="size-7" aria-label="Delete credential" onClick={() => remove(c.id)}>
                     <TrashIcon />
                   </Button>

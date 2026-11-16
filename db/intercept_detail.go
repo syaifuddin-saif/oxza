@@ -39,11 +39,13 @@ type InterceptAudit struct {
 	RuleName         string                  `json:"rule_name,omitempty"`
 	ConfigDigest     string                  `json:"config_digest,omitempty"`
 	ProfileID        int64                   `json:"profile_id,omitempty"`
+	JudgeAnswers     []JudgeAnswer           `json:"judge_answers,omitempty"` // closed-mode judge answers, in question order
 	ExecutionStatus  string                  `json:"execution_status"`
 	Output           string                  `json:"output,omitempty"`
 	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
 	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
-	// Targets is set on target approval requests only (target_key IS NOT NULL).
+	// Targets is set on the rows of the target gate only (decision_source = target):
+	// approval requests, blocks, and the first use of an exemption or pin version.
 	Targets []InterceptTarget `json:"targets,omitempty"`
 	// MergedAsk marks a target request that also carries the ask of a rule or of
 	// the judge: one row, one decision for both.
@@ -53,6 +55,14 @@ type InterceptAudit struct {
 	// the actor class (human).
 	Approver     string `json:"approver,omitempty"`
 	ApproverAddr string `json:"approver_addr,omitempty"`
+}
+
+// JudgeAnswer is the judge's closed answer to one code-owned question: Answer is
+// yes, no or unknown; Evidence is one line of at most 200 runes.
+type JudgeAnswer struct {
+	ID       string `json:"id"`
+	Answer   string `json:"answer"`
+	Evidence string `json:"evidence"`
 }
 
 // InterceptTarget is one asset target of a target approval request: what was
@@ -68,10 +78,16 @@ type InterceptTarget struct {
 	PinVersion  int       `json:"pin_version,omitempty"`
 	PinnedIPs   []string  `json:"pinned_ips,omitempty"`
 	Reason      string    `json:"reason,omitempty"` // no_pin | new_ip | revoked
-	Outcome     string    `json:"outcome"`          // requested | pinned | denied
+	Outcome     string    `json:"outcome"`          // requested | pinned | denied | pin_match | exempt | rule_blocked | resolve_failed | too_many | gate_unavailable
 	// NameOnlyEffective: requested while the upstream egress proxy was set; a pin
 	// created from this request covers the name only.
 	NameOnlyEffective bool `json:"name_only_effective,omitempty"`
+	// ExemptVoid: a stored exemption names this target, and did not apply because
+	// the name resolved to a private, loopback or otherwise local address.
+	ExemptVoid bool `json:"exempt_void,omitempty"`
+	// RedirectFrom: the origin (host:port) of the redirect hop that led to this
+	// target; empty when the call named the target itself.
+	RedirectFrom string `json:"redirect_from,omitempty"`
 }
 
 type InterceptDetail struct {
