@@ -771,8 +771,10 @@ CREATE TABLE IF NOT EXISTS task_scope (
     value       TEXT,          -- icp / keyword
     source      TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','agent','manual')),
     reason      TEXT,
+    expanded    BOOLEAN NOT NULL DEFAULT FALSE,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS expanded BOOLEAN NOT NULL DEFAULT FALSE;
 -- Old database upgrade: expand task scope to match the company scope's single-textbox recognition capability.
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
@@ -1256,6 +1258,11 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_note TEXT NOT NULL DE
 -- tested and did not work; confidence_rationale is why the conclusion holds.
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS counterevidence TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL DEFAULT '';
+-- Report stage after triage (none / submitted / accepted / rejected / duplicate).
+-- Separate from status so a finding can be confirmed and submitted at once; RSI
+-- lessons still read status. Server whitelist, no CHECK (same as status).
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none';
+CREATE INDEX IF NOT EXISTS idx_findings_report_state ON findings (report_state, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,
@@ -1555,13 +1562,17 @@ CREATE INDEX IF NOT EXISTS idx_rsi_lessons_kind  ON rsi_lessons(kind, updated_at
 
 -- One row per (lesson, source). The primary key makes extraction idempotent:
 -- a second run for the same task adds nothing and cannot inflate support.
+-- withdrawn_at keeps a retracted source on the row. Support and selection
+-- count only rows that are still live.
 CREATE TABLE IF NOT EXISTS rsi_lesson_evidence (
-    lesson_id   BIGINT NOT NULL REFERENCES rsi_lessons(id) ON DELETE CASCADE,
-    source_kind TEXT NOT NULL,
-    source_id   BIGINT NOT NULL,
-    detail      TEXT NOT NULL DEFAULT '',
+    lesson_id    BIGINT NOT NULL REFERENCES rsi_lessons(id) ON DELETE CASCADE,
+    source_kind  TEXT NOT NULL,
+    source_id    BIGINT NOT NULL,
+    detail       TEXT NOT NULL DEFAULT '',
+    withdrawn_at TIMESTAMPTZ,
     PRIMARY KEY (lesson_id, source_kind, source_id)
 );
+ALTER TABLE rsi_lesson_evidence ADD COLUMN IF NOT EXISTS withdrawn_at TIMESTAMPTZ;
 
 -- What was shown to which task, and in which mode (shadow = logged but not
 -- injected; inject = appended to the planner/worker system prompt).

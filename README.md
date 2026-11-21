@@ -62,6 +62,31 @@ docker compose logs artex | grep "Setup token"
 
 ---
 
+## Multi-provider workers
+
+In **System → LLM**, configure the profiles you want to use. In **System → Settings**,
+set the concurrent worker count to at least **2** before starting a task (the count
+applies to subsequently started tasks). In **System → Agents → Worker**, leave the
+model set to follow the task; a fixed Worker model takes precedence over rotation.
+
+When creating a task, select both profiles in **LLM config chain**, arrange their
+order, and enable **Enable multi-LLM worker rotation**. For an existing task, open
+its LLM config control, change the switch or profile order, and save.
+
+Rotation assigns successive worker intents A, B, A, B, regardless of completion
+order. Separate intents can run concurrently on different providers; each intent
+keeps its selected provider unless it fails over. Planner and other unbound roles
+continue using the task's current profile. Turning rotation off restores ordered
+task-level failover. An excluded provider is skipped, so an intent pinned to an
+exhausted profile falls back to the task's current profile instead of retrying it;
+rotation keeps cycling the whole list and does not rebalance around a dead provider.
+Saving the chain resets their failure state. Changes do not interrupt in-flight
+calls. The rotation cursor starts again after a server restart and saving the chain
+does not reset it; the profile order and switch remain persisted.
+
+The task creation and `PUT /api/tasks/{id}/llm` APIs accept `llm_rotate: true` alongside
+the ordered `llm_profile_ids`. Omitting `llm_rotate` on an update preserves its value.
+
 ## Screenshots
 
 | Tasks | Findings |
@@ -208,7 +233,11 @@ worker remains confined to the intent it claimed.
   </details>
 - **Verified findings**: findings carry a POE level, a verification status and a note; a finding is
   `verified` only when a bound proof/response and verbatim evidence quotes support it. Gzip/deflate
-  bodies are decoded before the quote check.
+  bodies are decoded before the quote check. The findings table supports bulk status updates, and
+  the report and export show each finding's proof strength next to its status.
+- **Traffic replay**: open a captured exchange and replay the recorded request (method, URL,
+  headers and stored body) from the traffic detail; replay stays disabled while only the body
+  preview is loaded.
 - **Vulnerability retest loop**: a dedicated `retester` agent re-runs a finding with optional fixed
   version/conditions, records `Still reproducible / Fixed / Cannot confirm`, and can move the
   finding to `Fixed` automatically. Original evidence and reports are preserved.
@@ -230,7 +259,10 @@ worker remains confined to the intent it claimed.
 - **Budgets**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a whole task (planner and
   workers); `ARTEX_INTENT_BUDGET_TOKENS` / `ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Near the
   limit the task enters a forced wrap-up; a worker is not started when the remaining budget cannot
-  cover it. Budgets are in memory: a restart starts fresh.
+  cover it. Spend already in `llm_usage` is restored after a restart. A task that is already inside
+  the wrap-up reserve only has that reserve left, so the revived run wraps up instead of starting
+  another worker. The per-worker cost estimate starts again from the defaults (50,000 tokens and
+  10 turns) until a worker finishes in this process.
 - **Noise governor**: `ARTEX_NOISE_PROFILE=quiet|balanced|aggressive` paces requests ARTEX sends to
   targets (per-host rate, burst, in-flight limit, jitter, backoff on 429/503, short GET caching).
   With a profile set, agents also receive low-and-slow flags for the installed scanners.
@@ -267,6 +299,9 @@ worker remains confined to the intent it claimed.
   for every call.
 - **MCP servers, skills, memory and a workspace**: extend the agent with remote tools and reusable
   prompt/playbook material.
+- **Web search**: the agent's search tool uses Brave, Tavily or the opt-in Keenable backend,
+  configured in **System → Settings** with the key encrypted at rest; search can also egress
+  through its own proxy.
 - **Single binary**: the Next.js UI is embedded with `go:embed`; PostgreSQL is the only external
   dependency.
 
@@ -393,6 +428,20 @@ runtime supports it.
 `/chat/completions` (or `/responses` for `openai-responses`), so their base **does** end in `/v1`
 (for example `https://api.openai.com/v1`).
 
+**OpenAI-compatible gateways**: any provider that serves an OpenAI-style
+`/v1/chat/completions` endpoint works through the **OpenAI** format — no dedicated format
+needed. Create a profile with format **OpenAI**, set **Base URL** to the gateway's `/v1`
+root, paste the key, then click the **↻** button next to *Model* to load the provider's
+catalog (`GET /v1/models`) and pick a model; models the provider adds later appear on the
+next refresh. For example, [NotHoly](https://notholy.com) (offensive-security models) uses
+base URL `https://api.notholy.com/v1` with an API key from its console.
+
+**Task archive storage**: local disk by default. Set `ARTEX_ARCHIVE_STORAGE=s3` to
+store cold task packages in an S3-compatible bucket and release their local
+package space after verification. Existing local archives remain usable. See
+[Task archive storage](docs/task-archive-storage.md) for configuration, permissions,
+integrity checks, temporary disk requirements and recovery.
+
 **Concurrency**: work agents per task, in "System Settings" (default 3).
 
 **Untrusted-output boundary (on by default)**: tool results for the worker, planner, chat and main
@@ -430,7 +479,13 @@ workers, else 50,000 tokens and 10 turns). Near the wrap-up reserve (the larger 
 tokens, and 2 turns) the task enters a forced wrap-up: the planner writes a summary and final goal
 judgment, and workers may only write back. The task then ends `done` if its goals are met, else
 `timeout`. Practical floor: below 50,000 tokens no worker starts; 50,000-70,000 typically gives one
-worker then wrap-up; pick well above 70,000 for real exploration.
+worker then wrap-up; pick well above 70,000 for real exploration. Planner, worker, judge, and
+compactor rows in `llm_usage` are counted back into the cap when a ledger is created, including
+after a restart and after a revived run drops its ledger. A restored task already inside the
+wrap-up reserve does not get another worker: only that reserve remains, and the run wraps up.
+Chat, goal decomposition, and side questions are stored on the same task and are not counted.
+The per-worker average is not restored (usage rows have no run boundary), so the estimate starts
+from the defaults until a worker finishes in this process.
 
 **Common flags**: `./start.sh -addr :8787 -proxy :8788` (`-addr` frontend/API, `-proxy` traffic
 recording proxy).
@@ -451,6 +506,10 @@ server {
     # ssl_certificate / ssl_certificate_key ...
 
     location / {
+        # 512 MiB combined file limit plus 1 MiB of multipart metadata.
+        client_max_body_size 513m;
+        proxy_request_buffering off;
+
         proxy_pass http://127.0.0.1:8787;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -492,6 +551,25 @@ a trusted peer can claim any client address.
 
 ## Operations
 
+### Troubleshooting an empty tool call
+
+In the task's session transcript, expand the affected tool call and compare **Command** and
+**Output**. The `UNTRUSTED_OUTPUT` markers identify the boundary around tool output. They are
+expected and should stay enabled while troubleshooting.
+
+- **Command shows `{}`.** The recorded tool input is an empty JSON object. For a tool that
+  requires a command, this means its command argument was missing. Check which model and version
+  produced the call.
+- **Command shows `(empty)` or `(failed to load)`.** The transcript has no input detail to display
+  or could not fetch it. If the session record contains a command, include that discrepancy in a
+  report.
+- **Output shows `[]`.** This is the recorded result body. Check the row's success or failure
+  indicator and its input separately before drawing conclusions about what ran.
+
+For a recurring problem, share the ARTEX version or commit, the model and version, and a sanitized
+excerpt of the affected input and result. Remove credentials, target data, and other sensitive
+content before sharing.
+
 ### Backups
 
 `scripts/backup.sh` dumps the Postgres database (and optionally the data directory) with
@@ -510,7 +588,8 @@ gunzip -c backups/artex-db-<timestamp>.sql.gz | docker compose exec -T postgres 
 ```
 
 Stored secrets (LLM API keys and proxies, MCP env, task credentials, notification channel config,
-Brave/Tavily search keys, web search and global proxies, the execution spec of custom tools) are
+Brave/Tavily search keys, web search and global proxies, the execution spec of custom tools, the
+capture-proxy rewrite rules) are
 encrypted in the database with the key in `keys/secret.key` (generated at first start, mode 0600,
 next to `jwt.key`). **A database backup without that key cannot restore those secrets**: back up
 `keys/` with the dump, separately. Deployments without a persistent disk set
@@ -605,6 +684,7 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 - Backend: `go run ./cmd/artex` (without `-tags embedui`, the frontend is not embedded)
 - Frontend: `cd web && npm run dev` (`/api` is reverse-proxied to the backend, with hot reload)
 - Tests: `go test ./...`
+- Reproduce all CI checks locally: `./scripts/verify.sh` (add `--full` for `-race` and the static web build)
 - Mock preview (no backend): `cd web && NEXT_PUBLIC_MOCK=1 npm run dev`
 
 ---
@@ -672,6 +752,10 @@ flowchart TB
 | **db** | PostgreSQL persistence (pgx); embedded schema and numbered migrations applied at startup |
 | **Supporting** | Recording MITM proxy, approval gate, async enrichment, MCP/skills/memory/report |
 
+For the code-level map (execution flow, trust boundaries, decisions) see
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); for startup, configuration precedence,
+backup and key rotation see [docs/OPS.md](docs/OPS.md).
+
 ---
 
 ## Security
@@ -682,7 +766,8 @@ Please report vulnerabilities privately through GitHub Security Advisories; see
 Operational security properties:
 
 - **Secrets at rest**: LLM keys/proxies, MCP environment, task credentials, notification config,
-  search keys, proxies, custom-tool execution specs and traffic evidence snapshots are encrypted
+  search keys, proxies, custom-tool execution specs, capture-proxy rewrite rules and traffic
+  evidence snapshots are encrypted
   with AES-256-GCM using `keys/secret.key` (or `ARTEX_SECRET_KEY`). ARTEX refuses to start when
   encrypted data exists and no usable key is available.
 - **First-run claim**: `/setup` requires a one-time token printed at startup; the UI binds to
