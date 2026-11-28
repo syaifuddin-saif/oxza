@@ -142,6 +142,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
+	// secondOpinion, if set, re-reviews high/critical findings with an
+	// independent LLM profile (agent/second_opinion.go). nil = off.
+	secondOpinion SecondOpinionClient
 	// triage, if set, is an advisory decision-model client used for closed-list
 	// judgements (currently the duplicate check in report_finding). nil = the
 	// judgement is left to the main model, exactly as before. See agent/triage.go.
@@ -1851,7 +1854,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
+			SecondOpinion  *SecondOpinionVerdict `json:"second_opinion,omitempty"`
+			SecondOpinionNote string `json:"second_opinion_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+		// Cross-model review of the claim (agent/second_opinion.go): advisory,
+		// runs for high/critical only, and never blocks or rewrites the finding.
+		if v, note, _ := t.attachSecondOpinion(ctx, input, recorded); v != nil || note != "" {
+			result.SecondOpinion = v
+			result.SecondOpinionNote = note
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). Bind verified HTTP traffic via bind_finding_traffic or the findings page; for non-HTTP goals, prove the goal with a fact backed by a recorded operator message. Do not create the finding again."

@@ -107,6 +107,23 @@ func Markdown(in Input) string {
 				fmt.Fprintf(&b, "**PoC / Evidence:**\n\n```\n%s\n```\n\n", f.PoC)
 			}
 			b.WriteString(qualityNarrative(f.Q)) // why it holds / what failed, only when written
+			// Compliance pointer (best-effort CWE → PCI-DSS / HIPAA / SOC 2 / GDPR).
+			// Silent when the class maps to no known CWE: a wrong control reference
+			// is worse than none.
+			if cwe := cweFor(f.VulnClass, f.Name); cwe != "" {
+				if comps, ok := complianceFor(cwe); ok {
+					var fws []string
+					for fw := range comps {
+						fws = append(fws, fw)
+					}
+					sort.Strings(fws)
+					var parts []string
+					for _, fw := range fws {
+						parts = append(parts, fw+" "+strings.Join(comps[fw], ", "))
+					}
+					fmt.Fprintf(&b, "**Compliance** (%s): %s\n\n", cwe, strings.Join(parts, " · "))
+				}
+			}
 			// The same warning, from the same helper, that the findings export prints: a
 			// report written against older evidence is stale on both surfaces or on neither.
 			b.WriteString(staleReportNotice(f.Q.ReportStale()))

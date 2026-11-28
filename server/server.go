@@ -966,6 +966,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/chat-bridges/{kind}/test", s.chatBridgeTest)
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	mux.HandleFunc("GET /api/report", s.getReport)
+	mux.HandleFunc("GET /api/report/sarif", s.getReportSARIF)
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
 	mux.HandleFunc("POST /api/chat", s.chat)
 	mux.HandleFunc("POST /api/chat/upload", s.chatUpload) // upload method 1: files land in uploads/ under the conversation/task work dir
@@ -4670,10 +4671,84 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
+	in, ok := s.reportInput(w, r)
+	if !ok {
+		return
+	}
+	md := report.Markdown(in)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(200)
+	_, _ = w.Write([]byte(md))
+}
+
+// getReportSARIF serves the same findings as GET /api/report, in SARIF 2.1.0,
+// for CI code-scanning. Locations come from each finding's anchored assets: the
+// first anchor with a domain or IP:port wins. A failed asset lookup leaves the
+// locations empty rather than failing the export — the findings are the
+// deliverable, the locator is a convenience.
+func (s *Server) getReportSARIF(w http.ResponseWriter, r *http.Request) {
+	in, ok := s.reportInput(w, r)
+	if !ok {
+		return
+	}
+	values := map[int64]string{}
+	var ids []int64
+	seen := map[int64]bool{}
+	for _, n := range in.Findings {
+		for _, a := range n.Anchors {
+			if !seen[a] {
+				seen[a] = true
+				ids = append(ids, a)
+			}
+		}
+	}
+	if len(ids) > 0 {
+		if assets, err := s.m.Assets().GetByIDs(ids); err == nil {
+			for _, a := range assets {
+				if v := assetLocator(a); v != "" {
+					values[a.ID] = v
+				}
+			}
+		} else {
+			log.Printf("[report] sarif asset lookup: %v", err)
+		}
+	}
+	raw, err := report.SARIF(report.SARIFInput{Input: in, AssetValues: values})
+	if err != nil {
+		writeErr(w, 500, "sarif export failed: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/sarif+json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `inline; filename="report.sarif"`)
+	w.WriteHeader(200)
+	_, _ = w.Write(raw)
+}
+
+// assetLocator renders the value a SARIF artifactLocation can carry: the domain
+// for a web asset, ip:port for a host asset.
+func assetLocator(a *db.Asset) string {
+	if a == nil {
+		return ""
+	}
+	if a.Domain != "" {
+		return a.Domain
+	}
+	if a.IP != "" {
+		if a.Port != nil && *a.Port > 0 {
+			return fmt.Sprintf("%s:%d", a.IP, *a.Port)
+		}
+		return a.IP
+	}
+	return ""
+}
+
+// reportInput loads what both report surfaces need, writing the error response
+// itself and reporting false when the caller must return.
+func (s *Server) reportInput(w http.ResponseWriter, r *http.Request) (report.Input, bool) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
-		return
+		return report.Input{}, false
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -4699,17 +4774,14 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		if quality, err = s.m.pg.FindingQualityByNodeID(taskID); err != nil {
 			log.Printf("[report] task=%s finding quality: %v", t.ID, err)
 			writeErr(w, 500, "report unavailable: the finding quality lookup failed, retry")
-			return
+			return report.Input{}, false
 		}
 	}
-	md := report.Markdown(report.Input{
+	return report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings, Coverage: ledger,
 		Quality: quality,
-	})
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.WriteHeader(200)
-	_, _ = w.Write([]byte(md))
+	}, true
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
